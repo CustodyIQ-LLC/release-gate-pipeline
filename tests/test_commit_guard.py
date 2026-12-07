@@ -47,6 +47,8 @@ class Guard(unittest.TestCase):
             self.tmp.cleanup()
 
     def runner(self, proj, t, *args, **env):
+        # the nested run does not inherit this run's system-wrapper probe (on CI it is set); a case sets its own
+        env = {"RGP_GIT_PROBE_SYSTEM_LOG": "", "RGP_GIT_PROBE_REQUIRED": "", **env}
         return run([sys.executable, "-B", str(RUNNER), "--root", str(proj), "--start-dir", str(t), *args],
                    cwd=Path(self.tmp.name), **env)
 
