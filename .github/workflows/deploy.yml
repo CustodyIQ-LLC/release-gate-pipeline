@@ -1,0 +1,453 @@
+# Part of release-gate-pipeline by CustodyIQ (https://custodyiq.net/). MIT License.
+#
+# THE RELEASE. A push to release/pages starts this workflow. Jobs, in order:
+#   gate          deployable only if the event is a push to the release branch and both the actor and the triggering
+#                 actor are the ONE release actor named in gate/release_config.json. Anything else (a person pushing,
+#                 a dispatched run) still tests and builds, but never deploys and never asks for an approval.
+#   test          ci.yml on the release commit (its skip proof may reuse a full-suite pass on the same tree).
+#   change-flags  inline; runs no repository code. Baseline = the commit of the last SUCCESSFUL GitHub deployment to the
+#                 environment (Deployments API, this job's token: deployments read). Flags: no baseline, the state
+#                 record disagrees with the baseline, the baseline is not an ancestor, workflows changed, gate/ changed,
+#                 a newer deployment that did not succeed. Every flag must be declared by the release intent.
+#   build         gate/build_release.py: refuses unless the release descends from the running release (the state
+#                 record), derives the operation from the content, seals a manifest. Uploaded as release-<run id>.
+#   verify        the run watcher's records for the release's two parents (gate/run_watch.py release-check), then
+#                 gate/verify_release.py: the build against its seal, the intent in the merge commit against everything.
+#                 Any difference is a refusal: no environment job runs and no approval is requested. On PASS it builds
+#                 the approval name from verified values, opening words first (a phone shows only the start).
+#   deploy        the environment job (github-pages: its required reviewer is the approval). Named with the approval
+#                 name. Before checkout: the approval check (this run's review history must show the configured
+#                 approver approving this environment, and the approver must not have triggered the run) and the
+#                 approved-name check (the job GitHub is running carries verify's name, whole). Then the binding (the
+#                 downloaded release is the verified one) before any credential is used, the verified operation's
+#                 steps in order, the publish (actions/deploy-pages), the live check, a rollback to the running
+#                 release's site if the live check fails, and the receipt, always uploaded.
+name: deploy
+
+on:
+  push:
+    branches: ["release/pages"]
+  workflow_dispatch:     # dormant: a dispatched run is never deployable (gate)
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      deployable: ${{ steps.who.outputs.deployable }}
+      release_actor: ${{ steps.who.outputs.release_actor }}
+      approver: ${{ steps.who.outputs.approver }}
+      environment: ${{ steps.who.outputs.environment }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Who triggered this run (inline; gate/release_config.json names the one release actor)
+        id: who
+        run: |
+          python3 -I - <<'RGP_GATE_PY'
+          import json, os, re
+          cfg = json.load(open("gate/release_config.json"))
+          actor, trig = os.environ["GITHUB_ACTOR"], os.environ["GITHUB_TRIGGERING_ACTOR"]
+          ra, ap = str(cfg.get("release_actor", "")), str(cfg.get("approver", ""))
+          login = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
+          why = []
+          if cfg.get("schema") != "rgp-release-config/1":
+              why.append("gate/release_config.json: unknown schema")
+          for k, v in (("release_actor", ra), ("approver", ap)):
+              if not login.fullmatch(v) or v.startswith("REPLACE-WITH-"):
+                  why.append(f"{k} is not set in gate/release_config.json")
+          if ra and ra.casefold() == ap.casefold():
+              why.append("the release actor and the approver are the same login")
+          if os.environ["GITHUB_EVENT_NAME"] != "push":
+              why.append(f"event {os.environ['GITHUB_EVENT_NAME']} is not a push")
+          if os.environ["GITHUB_REF"] != f"refs/heads/{cfg.get('release_branch')}":
+              why.append("the ref is not the release branch")
+          if actor != ra or trig != ra:
+              why.append(f"triggered by {trig} (actor {actor}), not by the release actor")
+          out = {"deployable": "false" if why else "true", "release_actor": ra, "approver": ap,
+                 "environment": str(cfg.get("environment", ""))}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.writelines(f"{k}={v}\n" for k, v in out.items())
+          print(f"actor={actor} triggering_actor={trig} ref={os.environ['GITHUB_REF']} deployable={out['deployable']}")
+          if why:
+              print("::notice::Not deployable: this run tests and builds but never deploys, and asks for no approval. " + "; ".join(why))
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+                  fh.write("### Not deployable\n\n" + "".join(f"- {w}\n" for w in why))
+          RGP_GATE_PY
+
+  test:
+    uses: ./.github/workflows/ci.yml
+    # the called workflow's skip proof reads this repository's run records
+    permissions:
+      contents: read
+      actions: read
+
+  change-flags:
+    needs: [gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: read
+    outputs:
+      baseline: ${{ steps.flags.outputs.baseline }}
+      mismatch: ${{ steps.flags.outputs.mismatch }}
+      not_ancestor: ${{ steps.flags.outputs.not_ancestor }}
+      workflows_changed: ${{ steps.flags.outputs.workflows_changed }}
+      pipeline_changed: ${{ steps.flags.outputs.pipeline_changed }}
+      previous_failed: ${{ steps.flags.outputs.previous_failed }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Change flags against the last successful GitHub deployment (inline; runs no repository code)
+        id: flags
+        env:
+          RGP_TOKEN: ${{ github.token }}
+          RGP_ENVIRONMENT: ${{ needs.gate.outputs.environment }}
+        run: |
+          python3 -I - <<'RGP_FLAGS_PY'
+          import json, os, re, subprocess, sys, urllib.parse, urllib.request
+          api, repo, sha = os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+          envname = os.environ["RGP_ENVIRONMENT"]
+          def get(path):
+              req = urllib.request.Request(f"{api}/repos/{repo}/{path}", headers={
+                  "Authorization": "Bearer " + os.environ["RGP_TOKEN"], "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "release-gate-pipeline-flags"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+          def git(*a):
+              return subprocess.run(["git", *a], capture_output=True, text=True, timeout=60)
+          try:
+              if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", envname):
+                  raise ValueError("no environment name from the gate job")
+              deps = get(f"deployments?environment={urllib.parse.quote(envname)}&per_page=100")
+              if not isinstance(deps, list):
+                  raise ValueError("the deployment list is not a list")
+              deps = sorted(deps, key=lambda d: (d.get("created_at") or "", d.get("id") or 0), reverse=True)
+              baseline, newer = None, []
+              for d in deps:
+                  statuses = get(f"deployments/{int(d['id'])}/statuses?per_page=100")
+                  if any(s.get("state") == "success" for s in statuses):
+                      baseline = d
+                      break
+                  newer.append(d["id"])
+              if baseline is None and len(deps) >= 100:
+                  raise ValueError("no successful deployment in the first 100: the baseline cannot be read")
+              state = json.loads(git("show", f"{sha}:release-state.json").stdout)
+              running = state.get("running_commit")
+              out = {"previous_failed": "yes" if newer else "no"}
+              if baseline is None:
+                  out.update(baseline="none", mismatch="no" if running is None else "yes", not_ancestor="no",
+                             workflows_changed="yes", pipeline_changed="yes")
+              else:
+                  b = str(baseline.get("sha", ""))
+                  if not re.fullmatch(r"[0-9a-f]{40}", b):
+                      raise ValueError("the baseline deployment has no commit")
+                  out.update(baseline=b, mismatch="no" if running == b else "yes")
+                  anc = git("merge-base", "--is-ancestor", b, sha).returncode
+                  out["not_ancestor"] = "no" if anc == 0 else "yes"
+                  diff = git("diff", "--name-only", b, sha)
+                  if anc not in (0, 1) or diff.returncode != 0:
+                      out.update(workflows_changed="yes", pipeline_changed="yes")
+                  else:
+                      names = diff.stdout.split("\n")
+                      out["workflows_changed"] = "yes" if any(n.startswith(".github/workflows/") for n in names) else "no"
+                      out["pipeline_changed"] = "yes" if any(n.startswith("gate/") for n in names) else "no"
+          except Exception as e:  # noqa: BLE001 -- unknown flags: verify cannot run, nothing is deployed
+              print(f"CHANGE_FLAGS=ERROR {type(e).__name__}: {e}")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.writelines(f"{k}={v}\n" for k, v in sorted(out.items()))
+          print("CHANGE_FLAGS " + " ".join(f"{k}={v}" for k, v in sorted(out.items())))
+          RGP_FLAGS_PY
+
+  build:
+    needs: [gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      operation: ${{ steps.build.outputs.operation }}
+      manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the release (descent from the running release; manifest seal)
+        id: build
+        run: python3 -B -I gate/build_release.py --out "${RUNNER_TEMP}/release"
+      - name: Upload the release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 90
+
+  verify:
+    needs: [gate, test, change-flags, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read        # the run watcher's records only (step runwatch)
+    outputs:
+      verdict: ${{ steps.verify.outputs.verdict }}
+      environment: ${{ steps.verify.outputs.environment }}
+      operation: ${{ steps.verify.outputs.operation }}
+      target_label: ${{ steps.verify.outputs.target_label }}
+      manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
+      intent_sha256: ${{ steps.verify.outputs.intent_sha256 }}
+      approval_name: ${{ steps.verify.outputs.approval_name }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+      # THE RUN WATCHER: this step reads the records for the release's two parents and never decides: it always
+      # succeeds and hands its state to the verify step, which refuses anything but CONFIRMED, and NOT_STARTED unless
+      # the intent declares run-not-started. No record (the watcher did not run) is MISSING: a refusal.
+      - name: Read the run watcher's records for the release's two parents (gate/run_watch.py release-check)
+        id: runwatch
+        env:
+          RGP_TOKEN: ${{ github.token }}
+          RGP_VERIFY_RECORD_DIR: ${{ runner.temp }}/verify
+        run: python3 -B -I gate/run_watch.py release-check
+      - name: Verify the release against its declared intent (refuses on anything missing or different)
+        id: verify
+        env:
+          RGP_RELEASE_DIR: ${{ runner.temp }}/release
+          RGP_VERIFY_RECORD_DIR: ${{ runner.temp }}/verify
+          RGP_BUILD_MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+          RGP_BUILD_OPERATION: ${{ needs.build.outputs.operation }}
+          RGP_FLAGS_BASELINE: ${{ needs.change-flags.outputs.baseline }}
+          RGP_FLAGS_MISMATCH: ${{ needs.change-flags.outputs.mismatch }}
+          RGP_FLAGS_NOT_ANCESTOR: ${{ needs.change-flags.outputs.not_ancestor }}
+          RGP_FLAGS_WORKFLOWS_CHANGED: ${{ needs.change-flags.outputs.workflows_changed }}
+          RGP_FLAGS_PIPELINE_CHANGED: ${{ needs.change-flags.outputs.pipeline_changed }}
+          RGP_FLAGS_PREVIOUS_FAILED: ${{ needs.change-flags.outputs.previous_failed }}
+          RGP_RUN_WATCH_STATE: ${{ steps.runwatch.outputs.state }}
+          RGP_RUN_WATCH_BASE: ${{ steps.runwatch.outputs.base }}
+          RGP_RUN_WATCH_HEAD: ${{ steps.runwatch.outputs.head }}
+        run: python3 -B -I gate/verify_release.py
+      - name: Upload the verification record (always, including a refusal)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verify-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verify
+          if-no-files-found: warn
+          retention-days: 90
+
+  deploy:
+    needs: [gate, build, verify]
+    if: >-
+      needs.gate.outputs.deployable == 'true'
+      && github.event_name == 'push'
+      && github.ref == 'refs/heads/release/pages'
+      && github.actor == needs.gate.outputs.release_actor
+      && github.triggering_actor == needs.gate.outputs.release_actor
+      && needs.verify.result == 'success'
+      && needs.verify.outputs.verdict == 'PASS'
+      && needs.verify.outputs.environment == 'github-pages'
+    name: "${{ needs.verify.outputs.approval_name }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30          # = job_limit_s in gate/release_config.json (the operator's time budget)
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    permissions:
+      contents: read
+      actions: read              # this run's review history and job names
+      pages: write               # actions/deploy-pages
+      id-token: write            # actions/deploy-pages (after the binding)
+    steps:
+      - name: Approval check (inline; this run's review history must show the approver approving this environment)
+        id: approval
+        env:
+          RGP_TOKEN: ${{ github.token }}
+          RGP_ENVIRONMENT: github-pages
+          RGP_APPROVER: ${{ needs.gate.outputs.approver }}
+          RGP_APPROVAL_RECORD: ${{ runner.temp }}/receipt/APPROVAL.json
+        # Fails closed whether or not GitHub enforced the required reviewer. Runs before checkout with python3 -I: no
+        # repository file is on disk or importable here.
+        run: |
+          python3 -I - <<'RGP_APPROVAL_PY'
+          import json, os, sys, time, urllib.request
+          with open(os.environ["GITHUB_ENV"], "a") as fh:      # the time budget starts here (gate/operator.py)
+              fh.write(f"RGP_JOB_START={int(time.time())}\n")
+          api, repo, run = os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
+          env, approver = os.environ["RGP_ENVIRONMENT"], os.environ["RGP_APPROVER"]
+          trigger, actor = os.environ["GITHUB_TRIGGERING_ACTOR"], os.environ["GITHUB_ACTOR"]
+          req = urllib.request.Request(f"{api}/repos/{repo}/actions/runs/{run}/approvals", headers={
+              "Authorization": "Bearer " + os.environ["RGP_TOKEN"], "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "release-gate-pipeline-approval"})
+          record = {"schema": "rgp-approval-check/1", "run_id": run, "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+                    "commit": os.environ.get("GITHUB_SHA"), "environment": env, "approver": approver, "trigger": trigger,
+                    "actor": actor, "history": []}
+          def save(verdict):   # the run's receipt carries the approval it ran on (or the refusal)
+              record["verdict"] = verdict
+              os.makedirs(os.path.dirname(os.environ["RGP_APPROVAL_RECORD"]), exist_ok=True)
+              with open(os.environ["RGP_APPROVAL_RECORD"], "w") as fh:
+                  json.dump(record, fh, indent=1, sort_keys=True)
+          def stop(why):
+              save("STOP " + why)
+              print("APPROVAL_CHECK=STOP " + why)
+              sys.exit(1)
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  history = json.load(r)
+          except Exception as e:  # noqa: BLE001
+              stop(f"the review history could not be read ({type(e).__name__})")
+          if not isinstance(history, list):
+              stop("the review history is not a list")
+          record["history"] = [{"state": h.get("state"), "user": (h.get("user") or {}).get("login"),
+                                "environments": [e.get("name") for e in h.get("environments") or []],
+                                "comment": h.get("comment")} for h in history]
+          if not approver:
+              stop("no approver configured")
+          mine = [h for h in history if env in [e.get("name") for e in h.get("environments") or []]]
+          if any(h.get("state") == "rejected" for h in mine):
+              stop(f"environment {env} was rejected in this run")
+          ok = [h for h in mine if h.get("state") == "approved"
+                and (h.get("user") or {}).get("login", "").casefold() == approver.casefold()]
+          if not ok:
+              stop(f"no approval of environment {env} by {approver} in this run's review history ({len(history)} record(s))")
+          if approver.casefold() in (trigger.casefold(), actor.casefold()):
+              stop(f"the approver {approver} triggered this run")
+          save("PASS")
+          print(f"APPROVAL_CHECK=PASS environment {env} approved by {approver}; run triggered by {trigger}")
+          RGP_APPROVAL_PY
+      - name: Approved name check (inline; the name GitHub shows for this job must be verify's name, whole)
+        id: approved_name
+        env:
+          RGP_TOKEN: ${{ github.token }}
+          RGP_EXPECTED_NAME: ${{ needs.verify.outputs.approval_name }}
+          RGP_NAME_RECORD: ${{ runner.temp }}/receipt/APPROVED_NAME.json
+        # The approver approved the name GitHub showed. If GitHub shortened or changed it, the approval did not state
+        # what would happen, and nothing runs.
+        run: |
+          python3 -I - <<'RGP_NAME_PY'
+          import json, os, sys, urllib.request
+          api, repo, run, attempt = (os.environ[k] for k in ("GITHUB_API_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+          want = os.environ["RGP_EXPECTED_NAME"]
+          req = urllib.request.Request(f"{api}/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100", headers={
+              "Authorization": "Bearer " + os.environ["RGP_TOKEN"], "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "release-gate-pipeline-name"})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  jobs = json.load(r).get("jobs") or []
+          except Exception as e:  # noqa: BLE001
+              jobs, want = [], want + f" (job list unreadable: {type(e).__name__})"
+          running = [j.get("name") for j in jobs if isinstance(j, dict) and j.get("status") == "in_progress"]
+          ok = " PASS | " in want and running.count(want) == 1
+          os.makedirs(os.path.dirname(os.environ["RGP_NAME_RECORD"]), exist_ok=True)
+          with open(os.environ["RGP_NAME_RECORD"], "w") as fh:
+              json.dump({"expected": want, "running_job_names": running, "verdict": "PASS" if ok else "STOP"}, fh, indent=1)
+          print(("APPROVED_NAME=PASS " if ok else "APPROVED_NAME=STOP the running job's name is not verify's name: ") + want)
+          sys.exit(0 if ok else 1)
+          RGP_NAME_PY
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0             # the rollback rebuilds the running release's site from its commit
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+      - name: Bind to the verified release (before any credential is used)
+        env:
+          RGP_RECEIPT_DIR: ${{ runner.temp }}/receipt
+          RGP_RELEASE_DIR: ${{ runner.temp }}/release
+          RGP_RELEASE_ACTOR: ${{ needs.gate.outputs.release_actor }}
+          RGP_VERIFIED_MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          RGP_VERIFIED_OPERATION: ${{ needs.verify.outputs.operation }}
+          RGP_VERIFIED_TARGET_LABEL: ${{ needs.verify.outputs.target_label }}
+          RGP_VERIFIED_INTENT_SHA256: ${{ needs.verify.outputs.intent_sha256 }}
+        run: python3 -B -I gate/operator.py bind
+      - name: Probe (noop-probe only; nothing is deployed)
+        if: needs.verify.outputs.operation == 'noop-probe'
+        env:
+          RGP_RECEIPT_DIR: ${{ runner.temp }}/receipt
+        run: python3 -B -I gate/operator.py step probe
+      - name: Stage the verified site
+        if: needs.verify.outputs.operation == 'pages-deploy'
+        env:
+          RGP_RECEIPT_DIR: ${{ runner.temp }}/receipt
+          RGP_RELEASE_DIR: ${{ runner.temp }}/release
+          RGP_PAGES_DIR: ${{ runner.temp }}/pages
+        run: python3 -B -I gate/operator.py step stage
+      - name: Package the staged site for Pages
+        if: needs.verify.outputs.operation == 'pages-deploy'
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: ${{ runner.temp }}/pages
+      - name: Publish to GitHub Pages
+        id: pages
+        if: needs.verify.outputs.operation == 'pages-deploy'
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+      - name: Live check (the published page must be the verified one)
+        id: confirm
+        if: needs.verify.outputs.operation == 'pages-deploy'
+        env:
+          RGP_RECEIPT_DIR: ${{ runner.temp }}/receipt
+          RGP_PAGES_OUTCOME: ${{ steps.pages.outcome }}
+          RGP_PAGE_URL: ${{ steps.pages.outputs.page_url }}
+        run: python3 -B -I gate/operator.py step confirm
+      - name: Rollback, 1 of 3 (stage the running release's site)
+        id: rbstage
+        if: failure() && steps.confirm.outputs.rollback == 'yes'
+        env:
+          RGP_RECEIPT_DIR: ${{ runner.temp }}/receipt
+          RGP_PAGES_PREVIOUS_DIR: ${{ runner.temp }}/pages-previous
+        run: python3 -B -I gate/operator.py step rollback-stage
+      - name: Rollback, 2 of 3 (package it)
+        if: failure() && steps.rbstage.outcome == 'success'
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          name: github-pages-rollback
+          path: ${{ runner.temp }}/pages-previous
+      - name: Rollback, 3 of 3 (publish it)
+        id: pagesrb
+        if: failure() && steps.rbstage.outcome == 'success'
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        with:
+          artifact_name: github-pages-rollback
+      - name: Rollback live check (else the release escalates)
+        if: failure() && steps.rbstage.outcome == 'success'
+        env:
+          RGP_RECEIPT_DIR: ${{ runner.temp }}/receipt
+          RGP_PAGES_OUTCOME: ${{ steps.pagesrb.outcome }}
+          RGP_PAGE_URL: ${{ steps.pagesrb.outputs.page_url }}
+        run: python3 -B -I gate/operator.py step rollback-confirm
+      - name: Finish (always; final status and the receipt's SHA256SUMS)
+        if: always()
+        env:
+          RGP_RECEIPT_DIR: ${{ runner.temp }}/receipt
+          RGP_PAGES_OUTCOME: ${{ steps.pages.outcome }}
+        run: python3 -B -I gate/operator.py finish
+      - name: Upload the receipt (always, including a stop)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt
+          if-no-files-found: error
+          retention-days: 90

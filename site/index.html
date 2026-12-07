@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<!-- Part of release-gate-pipeline by CustodyIQ (https://custodyiq.net/). MIT License. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>release-gate-pipeline: example site</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; color: #1b1f24; }
+  code { background: #f2f4f7; padding: 0 .25rem; border-radius: 3px; }
+  footer { margin-top: 3rem; font-size: .9rem; color: #57606a; }
+</style>
+</head>
+<body>
+<h1>This page was released through gates</h1>
+<p>It is the example deploy target of <code>release-gate-pipeline</code>. It reached GitHub Pages only after the
+release passed every gate: the release actor's push, the test suite, the change flags, a build that descends from the
+running release, a verification of the declared intent, a confirmed run for every push, a named approval by someone who
+did not start the run, a binding to the verified build, and a live check after publishing.</p>
+<p>If any of those had failed, this page would still show the previous release.</p>
+<footer>Part of release-gate-pipeline by <a href="https://custodyiq.net/">CustodyIQ</a> (https://custodyiq.net/). MIT License.</footer>
+</body>
+</html>

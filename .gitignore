@@ -1,0 +1,4 @@
+# Part of release-gate-pipeline by CustodyIQ (https://custodyiq.net/). MIT License.
+__pycache__/
+*.pyc
+/predictions/

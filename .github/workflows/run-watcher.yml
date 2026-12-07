@@ -1,0 +1,63 @@
+# Part of release-gate-pipeline by CustodyIQ (https://custodyiq.net/). MIT License.
+#
+# THE RUN WATCHER. Every push a release depends on comes with a pull request into the release branch: the pull request's
+# head (opened, synchronize, reopened, ready_for_review) and the merge itself (closed with merged = the push to the
+# release branch). For each, this job records whether the run that push must start (ci.yml for a head; deploy.yml for
+# a merge, or for a head that is itself a release branch) EXISTS within gate/run_watch.json's limit, counted from the
+# event's own time. "Not yet" is a wait; past the limit with none, the state is NOT STARTED, final, and recorded.
+#   CONFIRMED    the job succeeds; its record is uploaded.
+#   NOT STARTED  the job fails; its record is uploaded; ONE comment on the pull request (naming alert_login, if set)
+#   UNREADABLE   (GitHub's own notification, no outside service).
+# The record is artifact run-watch-<ci|deploy>-<commit>. deploy.yml's verify job (step runwatch) reads the records for
+# a release's two parents and refuses without a CONFIRMED for each, or a NOT STARTED the intent declares
+# (run-not-started). This job not running at all leaves no record: MISSING, a refusal, never a pass.
+#
+# Why pull_request: a scheduled workflow, or one started by another workflow's run, starts only from the default
+# branch's workflow files; pull_request runs this file as the pull request's merge carries it. The time limit lives in
+# gate/run_watch.json, not here: changing it is a gate change, flagged in the next release.
+# The check name a ruleset can require on pull requests into the release branch: run-watcher (the job's name below).
+name: run-watcher
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+    branches: ["release/pages"]
+
+permissions: {}
+
+jobs:
+  watch:
+    name: run-watcher
+    # a pull request closed without a merge pushed nothing: nothing to watch
+    if: github.event.action != 'closed' || github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80        # above gate/run_watch.json's largest allowed limit (3600 s) and its read grace
+    permissions:
+      contents: read
+      actions: read            # the run lists
+      pull-requests: write     # the alert comment only
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Watch for the run this push must start (gate/run_watch.py watch)
+        id: watch
+        env:
+          RGP_TOKEN: ${{ github.token }}
+          RGP_RUN_WATCH_DIR: ${{ runner.temp }}/run-watch
+        run: python3 -B -I gate/run_watch.py watch
+      - name: Upload the watch record (always, including NOT STARTED and a failed watch)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.watch.outputs.artifact || format('run-watch-unrecorded-{0}-{1}', github.run_id, github.run_attempt) }}
+          path: ${{ runner.temp }}/run-watch
+          if-no-files-found: error
+          overwrite: true      # a re-run decides from the same event time and the runs' own creation times
+          retention-days: 90
+      - name: Alert on the pull request (only when the watch did not confirm)
+        if: failure()
+        env:
+          RGP_TOKEN: ${{ github.token }}
+          RGP_RUN_WATCH_DIR: ${{ runner.temp }}/run-watch
+        run: python3 -B -I gate/run_watch.py alert

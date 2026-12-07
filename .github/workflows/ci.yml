@@ -1,0 +1,80 @@
+# Part of release-gate-pipeline by CustodyIQ (https://custodyiq.net/). MIT License.
+#
+# CI: the full test suite on every push to a working branch. deploy.yml also calls this workflow, so a release is built
+# only from a commit whose suite passed in that same run. No secrets and no write permission.
+#
+# THE SKIP: the full suite is skipped ONLY when gate/skip_proof.py proves, from this repository's own Actions run records
+# (actions: read) and this checkout's Git objects, a successful full-suite run of a commit with the SAME TREE as this
+# one. Then only the commit-dependent tests run (the commit guard in tests/run.py fails any full run in which a test
+# reads Git metadata, the ref or the commit without the commit_dependent mark). Anything else, and any doubt, runs the
+# full suite. The log states which: "RGP_SKIP_PROOF FULL_SUITE (...)" or "RGP_SKIP_PROOF SKIPPED_FULL_SUITE ...".
+name: ci
+
+on:
+  push:
+    branches-ignore: ["release/pages"]   # deploy.yml calls this workflow itself for release commits
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read          # the skip proof reads this repository's run records and the proving job's log; nothing else
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: test suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out (full history; the skip proof looks for commits with the same tree)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Skip proof
+        id: proof
+        env:
+          RGP_TOKEN: ${{ github.token }}
+        # standard library only, isolated (-I); it always exits 0 and writes decision=FULL unless the skip is proven
+        run: python3 -B -I gate/skip_proof.py
+
+      - name: Git call wrapper for the full suite (the commit guard sees every git call, by name or by path)
+        if: steps.proof.outputs.decision != 'SKIP'
+        # /usr/bin/git becomes gate/git_wrapper.sh, which appends one line per call to the log and runs the real git.
+        # If it cannot be installed, the suite still runs in full, but the guard reports the wrapper DEAD and fails the
+        # run (RGP_GIT_PROBE_REQUIRED=system below), so no failure here is ever turned into a success.
+        run: |
+          test -x /usr/bin/git && test ! -e /usr/bin/git.rgp-real
+          sudo cp /usr/bin/git /usr/bin/git.rgp-real
+          sudo install -m 0666 /dev/null /var/tmp/rgp-git-calls.log
+          sudo install -m 0755 gate/git_wrapper.sh /usr/bin/git
+          git --version
+
+      - name: Full test suite
+        if: steps.proof.outputs.decision != 'SKIP'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          RGP_GIT_PROBE_SYSTEM_LOG: /var/tmp/rgp-git-calls.log
+          RGP_GIT_PROBE_REQUIRED: system
+        # The record line (gate/skip_proof.py reads it back from this job's log): the commit and its tree. It is printed
+        # through printf so that the script text GitHub echoes into the log never matches the record pattern itself.
+        run: |
+          printf '%s commit=%s tree=%s\n' RGP_SUITE_RECORD "${GITHUB_SHA}" "$(git rev-parse 'HEAD^{tree}')"
+          python3 -B tests/run.py --full
+
+      - name: Commit-dependent subset (the full suite is proven on this tree)
+        if: steps.proof.outputs.decision == 'SKIP'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          RGP_PROOF_RUN: ${{ steps.proof.outputs.proof_run }}
+          RGP_PROOF_TREE: ${{ steps.proof.outputs.proof_tree }}
+          RGP_SUBSET: ${{ steps.proof.outputs.subset }}
+        # The subset must be exactly the commit-dependent tests; anything else fails.
+        run: |
+          [ "${RGP_SUBSET}" = "commit_dependent" ] || { echo "the proof's subset '${RGP_SUBSET}' is not 'commit_dependent'"; exit 1; }
+          echo "SKIPPED_FULL_SUITE proven by run ${RGP_PROOF_RUN} (tree ${RGP_PROOF_TREE}); running the commit_dependent tests"
+          python3 -B tests/run.py --subset

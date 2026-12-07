@@ -1,0 +1,12 @@
+{
+ "about": "Part of release-gate-pipeline by CustodyIQ (https://custodyiq.net/). MIT License.",
+ "schema": "rgp-release-config/1",
+ "release_branch": "release/pages",
+ "environment": "github-pages",
+ "release_actor": "REPLACE-WITH-RELEASE-ACTOR",
+ "approver": "REPLACE-WITH-APPROVER",
+ "site_dir": "site",
+ "job_limit_s": 1800,
+ "reserve_s": 300,
+ "confirm_wait_s": 300
+}

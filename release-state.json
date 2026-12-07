@@ -1,0 +1,8 @@
+{
+ "about": "Part of release-gate-pipeline by CustodyIQ (https://custodyiq.net/). MIT License.",
+ "schema": "rgp-release-state/1",
+ "running_commit": null,
+ "running_label": "none",
+ "site_tree": null,
+ "recorded_from_run": null
+}

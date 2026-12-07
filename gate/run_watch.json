@@ -1,0 +1,8 @@
+{
+ "about": "Part of release-gate-pipeline by CustodyIQ (https://custodyiq.net/). MIT License.",
+ "schema": "rgp-run-watch-config/1",
+ "limit_s": 600,
+ "poll_s": 20,
+ "read_timeout_s": 30,
+ "alert_login": ""
+}
